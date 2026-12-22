@@ -380,6 +380,7 @@ def view_dashboard(
     )
 
     print(f"[DEBUG CHECK] Total rows in participant_rows list: {len(participant_rows)}")
+    stats_html = render_stats_section(compute_study_stats(c))
     # -------------------------------------------------------------
     # Complete Page HTML
     # -------------------------------------------------------------
@@ -400,6 +401,15 @@ def view_dashboard(
             .filters a {{ color: #64748b; font-size: 13px; text-decoration: none; margin-left: 6px; }}
             .type-select {{ padding: 4px 8px; border: 1px solid #cbd5e1; border-radius: 4px; font-size: 13px; background: white; cursor: pointer; }}
             pre.json-box {{ background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 6px; padding: 10px; font-size: 11px; white-space: pre-wrap; word-break: break-word; max-height: 250px; overflow-y: auto; margin-top: 8px; }}
+            .stat-hero {{ background: #0f172a; color: white; border-radius: 8px; padding: 20px 24px; margin-bottom: 16px; }}
+            .stat-hero .stat-label, .stat-hero .stat-note {{ color: #cbd5e1; }}
+            .stat-hero-value {{ font-size: 44px; font-weight: 700; margin: 4px 0; }}
+            .stat-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; }}
+            .stat-tile {{ background: white; border-radius: 8px; padding: 16px 20px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }}
+            .stat-label {{ font-size: 13px; font-weight: 600; color: #475569; }}
+            .stat-value {{ font-size: 32px; font-weight: 700; color: #0f172a; margin: 4px 0; }}
+            .stat-note {{ font-size: 12px; color: #64748b; }}
+            .stat-footnote {{ font-size: 12px; color: #64748b; margin-top: 12px; }}
             .search-box {{ width: 100%; max-width: 400px; padding: 10px 14px; margin-bottom: 20px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 14px; outline: none; }}
         </style>
         <script>
@@ -440,6 +450,9 @@ def view_dashboard(
         </script>
     </head>
     <body>
+        <h2>Study Overview</h2>
+        {stats_html}
+
         <h2>Registered Participants</h2>
         <input type="text" id="phoneSearch" class="search-box" placeholder="Search by phone number..." onkeyup="filterByPhone()" />
         <table id="participantsTable">
@@ -1058,6 +1071,117 @@ def get_participant_activity(c):
             }
         )
     return participants
+
+
+# Dashboard headline numbers. A participant counts as dropped off once they have been
+# silent for DROPPED_OFF_AFTER without finishing (or were marked dropped_out by an admin fix).
+# Silence shorter than that is "in progress", so people who skip a day are not counted as lost.
+DROPPED_OFF_AFTER = timedelta(hours=72)
+
+
+def compute_study_stats(c):
+    """Registered / completed / in progress / dropped off, plus photo counts, for the dashboard."""
+    now = datetime.now()
+
+    c.execute(
+        """
+        SELECT phone_number, status, start_timestamp, last_inbound_at FROM users
+    """
+    )
+    people = {
+        phone: {
+            "status": status,
+            "start": datetime.fromtimestamp(start_ts) if start_ts else None,
+            "last_inbound": datetime.fromtimestamp(last_in) if last_in else None,
+            "days_logged": 0,
+            "last_log": None,
+        }
+        for phone, status, start_ts, last_in in c.fetchall()
+    }
+
+    # Anyone who logged a meal counts as registered, even without a users row
+    c.execute(
+        """
+        SELECT phone_number, MAX(timestamp), COUNT(DISTINCT substr(timestamp, 1, 10))
+        FROM test_meal_logs GROUP BY phone_number
+    """
+    )
+    for phone, last_log, days_logged in c.fetchall():
+        p = people.setdefault(
+            phone, {"status": None, "start": None, "last_inbound": None}
+        )
+        p["days_logged"] = days_logged or 0
+        p["last_log"] = _parse_db_ts(last_log)
+
+    completed = in_progress = dropped_off = 0
+    for p in people.values():
+        if p["days_logged"] >= STUDY_LENGTH_DAYS:
+            completed += 1
+            continue
+        seen = [d for d in (p["last_log"], p["last_inbound"], p["start"]) if d]
+        last_seen = max(seen) if seen else None
+        if p["status"] == "dropped_out" or (
+            last_seen is None or now - last_seen >= DROPPED_OFF_AFTER
+        ):
+            dropped_off += 1
+        else:
+            in_progress += 1
+
+    c.execute(
+        """
+        SELECT
+            SUM(CASE WHEN image_path IS NOT NULL AND image_path != 'text_only' THEN 1 ELSE 0 END),
+            SUM(CASE WHEN image_path = 'text_only' THEN 1 ELSE 0 END)
+        FROM test_meal_logs
+    """
+    )
+    photos, text_notes = c.fetchone()
+
+    registered = len(people)
+    return {
+        "registered": registered,
+        "completed": completed,
+        "in_progress": in_progress,
+        "dropped_off": dropped_off,
+        "photos_logged": photos or 0,
+        "text_notes_logged": text_notes or 0,
+        "completion_rate": round(100 * completed / registered, 1) if registered else 0.0,
+        "dropped_off_after_hours": int(DROPPED_OFF_AFTER.total_seconds() // 3600),
+    }
+
+
+def render_stats_section(stats):
+    """The summary strip at the top of /admin/dashboard."""
+    hours = stats["dropped_off_after_hours"]
+    tiles = [
+        ("Registered participants", stats["registered"], "Signed up or logged at least one meal"),
+        ("Completed", stats["completed"], f"Logged meals on {STUDY_LENGTH_DAYS} different days"),
+        ("Dropped off", stats["dropped_off"], f"Not finished and silent for {hours}h or more"),
+        ("Meal photos logged", stats["photos_logged"], f"Plus {stats['text_notes_logged']} text-only notes"),
+    ]
+    tiles_html = "".join(
+        f"""
+            <div class="stat-tile">
+                <div class="stat-label">{label}</div>
+                <div class="stat-value">{value:,}</div>
+                <div class="stat-note">{note}</div>
+            </div>"""
+        for label, value, note in tiles
+    )
+    return f"""
+        <div class="stat-hero">
+            <div class="stat-label">Completion rate</div>
+            <div class="stat-hero-value">{stats['completion_rate']}%</div>
+            <div class="stat-note">{stats['completed']} of {stats['registered']} registered participants completed.
+                {stats['in_progress']} still in progress.</div>
+        </div>
+        <div class="stat-grid">{tiles_html}
+        </div>
+        <p class="stat-footnote">Registered = completed + in progress + dropped off. A participant counts as dropped off
+            once they have gone {hours} hours without posting before reaching {STUDY_LENGTH_DAYS} logged days. If they post again,
+            they move back to in progress (unless they were marked dropped_out).</p>
+    """
+
 
 
 def send_template(phone_number: str, template_name: str) -> bool:
