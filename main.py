@@ -1846,6 +1846,25 @@ def trigger_dropoffs_now():
     }
 
 
+@app.get("/admin/export-db")
+def export_db():
+    """Downloads a consistent copy of the whole SQLite database (every table) as a backup."""
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp.close()
+    src = sqlite3.connect(DB_FILE)
+    dst = sqlite3.connect(tmp.name)
+    src.backup(dst)
+    dst.close()
+    src.close()
+    stamp = datetime.now().strftime("%Y%m%d_%H%M")
+    return FileResponse(
+        tmp.name,
+        filename=f"leodietbot_backup_{stamp}.db",
+        media_type="application/octet-stream",
+        background=BackgroundTask(os.remove, tmp.name),
+    )
+
+
 @app.get("/admin/reset-dropoffs")
 def reset_dropoffs(apply: bool = False):
     """Re-arms dropoff_1 for everyone whose last drop-off was not confirmed delivered or read.
