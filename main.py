@@ -1183,14 +1183,6 @@ def render_stats_section(stats):
     """
 
 
-@app.get("/admin/stats")
-def study_stats():
-    """The dashboard headline numbers as JSON."""
-    conn = sqlite3.connect(DB_FILE)
-    stats = compute_study_stats(conn.cursor())
-    conn.close()
-    return stats
-
 
 def send_template(phone_number: str, template_name: str) -> bool:
     return send_template_get_id(phone_number, template_name) is not None
