@@ -724,7 +724,13 @@ def init_db():
         pass
 
     # Delivery tracking for the day_15 thank-you: Meta's message id and its latest status
-    for column in ("completion_wamid TEXT", "completion_status TEXT"):
+    # ...and the same for the latest dropoff_1 nudge
+    for column in (
+        "completion_wamid TEXT",
+        "completion_status TEXT",
+        "dropoff_wamid TEXT",
+        "dropoff_status TEXT",
+    ):
         try:
             c.execute(f"ALTER TABLE users ADD COLUMN {column}")
             conn.commit()
@@ -1027,7 +1033,8 @@ def get_participant_activity(c):
             u.dropoff_sent,
             u.completed_notified,
             COUNT(DISTINCT substr(m.timestamp, 1, 10)) AS days_logged,
-            u.completion_status
+            u.completion_status,
+            u.dropoff_status
         FROM test_meal_logs m
         LEFT JOIN users u ON m.phone_number = u.phone_number
         GROUP BY m.phone_number
@@ -1045,6 +1052,7 @@ def get_participant_activity(c):
         completed_notified,
         days_logged,
         completion_status,
+        dropoff_status,
     ) in c.fetchall():
         first_dt = _parse_db_ts(first_log)
         if not first_dt:
@@ -1068,6 +1076,7 @@ def get_participant_activity(c):
                 "completed_notified": bool(completed_notified),
                 "days_logged": days_logged,
                 "completion_status": completion_status,
+                "dropoff_status": dropoff_status,
             }
         )
     return participants
@@ -1280,11 +1289,11 @@ def check_and_send_study_completions(dry_run: bool = None):
 def find_status_corrections(c):
     """Participants marked 'completed' (by the old day-15 job) without 15 logged days.
 
-    They are moved to 'dropped_out' (stops all nudges). completed_notified is left
-    untouched: it records that a thank-you was actually sent to them.
+    They are moved back to 'active' so they get meal reminders and nudges again.
+    completed_notified is left untouched: it records that a thank-you was actually sent.
     """
     return [
-        {**p, "new_status": "dropped_out"}
+        {**p, "new_status": "active"}
         for p in get_participant_activity(c)
         if p["status"] == "completed" and p["days_logged"] < STUDY_LENGTH_DAYS
     ]
@@ -1301,13 +1310,13 @@ def apply_status_corrections():
         )
     conn.commit()
     conn.close()
-    print(f"[Status Fix] Marked {len(corrections)} participant(s) as dropped_out.")
+    print(f"[Status Fix] Moved {len(corrections)} participant(s) back to active.")
     return corrections
 
 
 @app.get("/admin/fix-statuses")
 def fix_statuses(apply: bool = False):
-    """Preview (default) or apply=true: move wrongly 'completed' participants to dropped_out."""
+    """Preview (default) or apply=true: move wrongly 'completed' participants back to active."""
     if apply:
         changed = apply_status_corrections()
         return {"applied": True, "count": len(changed), "changed": changed}
@@ -1338,11 +1347,33 @@ def reset_completions(apply: bool = False):
 
 
 def handle_message_statuses(statuses):
-    """Tracks delivery of the day_15 thank-you; a failed delivery re-arms it for the next run."""
+    """Tracks delivery of the day_15 thank-you and dropoff_1; a failed delivery re-arms it."""
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
     for st in statuses:
         wamid, status = st.get("id"), st.get("status")
+        if status == "failed":
+            # Log every failed delivery with Meta's reason, whatever the message was
+            print(f"[Delivery Failed] {st.get('recipient_id')}: {st.get('errors')}")
+        c.execute("SELECT phone_number FROM users WHERE dropoff_wamid = ?", (wamid,))
+        row = c.fetchone()
+        if row:
+            if status == "failed":
+                err = (st.get("errors") or [{}])[0]
+                label = f"failed: {err.get('code')} {err.get('title', '')}".strip()
+                # Re-arm so the next drop-off run tries again
+                c.execute(
+                    "UPDATE users SET dropoff_sent = 0, dropoff_status = ? WHERE phone_number = ?",
+                    (label, row[0]),
+                )
+                print(f"[Drop-Off] Delivery to {row[0]} {label}")
+            elif status in ("delivered", "read"):
+                c.execute(
+                    "UPDATE users SET dropoff_status = ? WHERE phone_number = ?",
+                    (status, row[0]),
+                )
+                print(f"[Drop-Off] {status} by {row[0]}")
+            continue
         c.execute("SELECT phone_number FROM users WHERE completion_wamid = ?", (wamid,))
         row = c.fetchone()
         if not row:
@@ -1780,14 +1811,17 @@ def check_and_send_dropoffs(dry_run: bool = None):
         if dry_run:
             print(f"[Drop-Off DRY RUN] Would send {DROPOFF_TEMPLATE_NAME} to {phone}")
             continue
-        if send_template(phone, DROPOFF_TEMPLATE_NAME):
+        wamid = send_template_get_id(phone, DROPOFF_TEMPLATE_NAME)
+        if wamid:
+            # Marked as sent now; reverted by handle_message_statuses if delivery fails
             c.execute(
                 """
-                INSERT INTO users (phone_number, dropoff_sent)
-                VALUES (?, 1)
-                ON CONFLICT(phone_number) DO UPDATE SET dropoff_sent = 1
+                INSERT INTO users (phone_number, dropoff_sent, dropoff_wamid, dropoff_status)
+                VALUES (?, 1, ?, 'sent')
+                ON CONFLICT(phone_number) DO UPDATE SET dropoff_sent = 1,
+                    dropoff_wamid = excluded.dropoff_wamid, dropoff_status = 'sent'
             """,
-                (phone,),
+                (phone, wamid),
             )
             conn.commit()
             sent.append(phone)
@@ -1810,6 +1844,52 @@ def trigger_dropoffs_now():
         "eligible": len(result["eligible"]),
         "dropoffs_sent": len(result["sent"]),
     }
+
+
+@app.get("/admin/export-db")
+def export_db():
+    """Downloads a consistent copy of the whole SQLite database (every table) as a backup."""
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp.close()
+    src = sqlite3.connect(DB_FILE)
+    dst = sqlite3.connect(tmp.name)
+    src.backup(dst)
+    dst.close()
+    src.close()
+    stamp = datetime.now().strftime("%Y%m%d_%H%M")
+    return FileResponse(
+        tmp.name,
+        filename=f"leodietbot_backup_{stamp}.db",
+        media_type="application/octet-stream",
+        background=BackgroundTask(os.remove, tmp.name),
+    )
+
+
+@app.get("/admin/reset-dropoffs")
+def reset_dropoffs(apply: bool = False):
+    """Re-arms dropoff_1 for everyone whose last drop-off was not confirmed delivered or read.
+
+    Use this after drop-offs that Meta accepted but never delivered (sends made before
+    delivery tracking existed have no dropoff_status). Preview by default; apply=true
+    clears the flags. Then run /admin/trigger-dropoffs again.
+    """
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute(
+        """
+        SELECT phone_number, dropoff_status FROM users
+        WHERE dropoff_sent = 1 AND COALESCE(dropoff_status, '') NOT IN ('delivered', 'read')
+    """
+    )
+    rows = [{"phone": p, "dropoff_status": st} for p, st in c.fetchall()]
+    if apply:
+        c.executemany(
+            "UPDATE users SET dropoff_sent = 0 WHERE phone_number = ?",
+            [(r["phone"],) for r in rows],
+        )
+        conn.commit()
+    conn.close()
+    return {"applied": apply, "count": len(rows), "participants": rows}
 
 
 @app.get("/admin/preview-dropoffs")
