@@ -1747,16 +1747,16 @@ def start_scheduler():
 
 def dropoff_skip_reason(p):
     """Why a participant would NOT get dropoff_1 right now (None = they would get it)."""
-    if p["status"] == "completed":
+    if p["days_logged"] >= STUDY_LENGTH_DAYS:
         return "completed the study"
+    # status 'completed' with fewer than 15 logged days was set by the old calendar-based
+    # day-15 job, so those participants still count as mid-study here
     if p["status"] == "dropped_out":
         return "dropped out"
     if p["dropoff_sent"]:
         return "drop-off already sent for this silence (re-arms when they post again)"
     if p["hours_silent"] < DROPOFF_SILENCE.total_seconds() / 3600:
         return "posted within the last 24 hours"
-    if p["days_logged"] >= STUDY_LENGTH_DAYS:
-        return "logged all 15 days: gets the thank-you instead"
     return None
 
 
