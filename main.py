@@ -1802,8 +1802,7 @@ def check_and_send_dropoffs(dry_run: bool = None):
 
 @app.get("/admin/trigger-dropoffs")
 def trigger_dropoffs_now():
-    # DROP-OFFS PAUSED: focusing on the completion flow. Remove this return to re-enable.
-    return {"status": "disabled", "detail": "Drop-offs are paused"}
+    # Manual trigger only: the hourly drop-off job in start_scheduler stays paused.
     result = check_and_send_dropoffs()
     return {
         "status": "success",
