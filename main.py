@@ -1846,6 +1846,33 @@ def trigger_dropoffs_now():
     }
 
 
+@app.get("/admin/reset-dropoffs")
+def reset_dropoffs(apply: bool = False):
+    """Re-arms dropoff_1 for everyone whose last drop-off was not confirmed delivered or read.
+
+    Use this after drop-offs that Meta accepted but never delivered (sends made before
+    delivery tracking existed have no dropoff_status). Preview by default; apply=true
+    clears the flags. Then run /admin/trigger-dropoffs again.
+    """
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute(
+        """
+        SELECT phone_number, dropoff_status FROM users
+        WHERE dropoff_sent = 1 AND COALESCE(dropoff_status, '') NOT IN ('delivered', 'read')
+    """
+    )
+    rows = [{"phone": p, "dropoff_status": st} for p, st in c.fetchall()]
+    if apply:
+        c.executemany(
+            "UPDATE users SET dropoff_sent = 0 WHERE phone_number = ?",
+            [(r["phone"],) for r in rows],
+        )
+        conn.commit()
+    conn.close()
+    return {"applied": apply, "count": len(rows), "participants": rows}
+
+
 @app.get("/admin/preview-dropoffs")
 def preview_dropoffs(show_all: bool = False):
     """Lists who would get the dropoff_1 template right now. Never sends.
